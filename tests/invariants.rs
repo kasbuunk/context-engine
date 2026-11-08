@@ -51,6 +51,8 @@ impl Env {
             .arg(&self.db)
             .args(args)
             .env_remove("CE_DB")
+            .env_remove("CE_READERS")
+            .env_remove("CE_POLICY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -498,4 +500,64 @@ fn down_is_contamination_trace() {
     ]
     .into();
     assert_eq!(down, want);
+}
+
+// --- read access (§2.7) ----------------------------------------------------------
+
+#[test]
+fn readers_see_only_what_every_label_allows_and_labels_follow_provenance() {
+    let env = Env::new();
+    let policy = env.path().join("policy.json");
+    std::fs::write(
+        &policy,
+        json!({
+            "labels": {"private": ["kas"], "household": ["kas", "camille"]},
+            "rules": [{"match": {"type": "kitchen*"}, "label": "household"}],
+            "default": "private"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let kitchen = json!({"type": "kitchen-audio", "repeatability": "stable"}).to_string();
+    let k = hash(&env.one(&["ingest", "--stdin", "--spec", &kitchen], "shared zebra"));
+    let p = env.text("private zebra");
+    let from_k = env.synth("note zebra from kitchen", &[&k], &[], None);
+    let mixed = env.synth("note zebra mixed", &[&k], &[&p], None);
+
+    let pol = policy.to_str().unwrap();
+    let as_both = |args: &[&str]| {
+        let mut a = vec!["--readers", "kas,camille", "--policy", pol];
+        a.extend(args);
+        a.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+    };
+    let run = |args: &[&str]| {
+        let a = as_both(args);
+        env.ce(&a.iter().map(String::as_str).collect::<Vec<_>>(), "")
+    };
+    let fail = |args: &[&str]| {
+        let a = as_both(args);
+        env.fails(&a.iter().map(String::as_str).collect::<Vec<_>>(), "")
+    };
+
+    let hits: BTreeSet<String> = run(&["search", "zebra"]).iter().map(hash).collect();
+    assert_eq!(hits, BTreeSet::from([k.clone(), from_k.clone()]));
+    assert_eq!(env.ce(&["search", "zebra"], "").len(), 4, "no readers: everything");
+    assert_eq!(env.ce(&["--readers", "kas", "--policy", pol, "search", "zebra"], "").len(), 4);
+
+    assert!(fail(&["show", &p]).contains("no artifact"));
+    assert!(fail(&["show", &mixed]).contains("no artifact"));
+    assert!(fail(&["up", &mixed]).contains("no artifact"));
+    let down: BTreeSet<String> = run(&["down", &k]).iter().map(hash).collect();
+    assert_eq!(down, BTreeSet::from([k.clone(), from_k.clone()]));
+    let shown = &run(&["show", &k])[0];
+    assert_eq!(shown["edges_in"].as_array().unwrap().len(), 1, "the mixed note's edge is hidden");
+
+    // A synthesis cannot cite what its readers may not see, and they cannot write sources.
+    let spec = llm().to_string();
+    let a = as_both(&["synth", "--spec", &spec, "--subject", &p]);
+    let err = env.fails(&a.iter().map(String::as_str).collect::<Vec<_>>(), "a laundered note");
+    assert!(err.contains("no artifact"), "{err}");
+    assert!(fail(&["ingest", "--stdin", "--spec", &kitchen]).contains("only reads"));
+    // An unknown reader reads nothing: the policy fails closed.
+    assert!(env.ce(&["--readers", "eve", "--policy", pol, "search", "zebra"], "").is_empty());
 }

@@ -22,11 +22,14 @@ const SCHEMA: &str = include_str!("../schema.sql");
 const REPEATABILITY: [&str; 4] = ["decaying", "manual", "stable", "volatile"];
 const STATUSES: [&str; 4] = ["ok", "empty", "partial", "failed"];
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 macro_rules! bail {
     ($($arg:tt)*) => { return Err(format!($($arg)*).into()) };
 }
+
+mod access;
+use access::{Access, Policy};
 
 // --- hashing (§2.4) ----------------------------------------------------------
 
@@ -81,13 +84,15 @@ fn format_utc(secs: i64, micros: u32) -> String {
 struct Store {
     db_path: PathBuf,
     blob_root: PathBuf,
+    /// Set with --readers: reads show only what they may all see (§2.7).
+    access: Option<Access>,
 }
 
 impl Store {
     fn new(db: &Path) -> Result<Self> {
         let db_path = std::path::absolute(db)?;
         let blob_root = db_path.parent().unwrap_or(Path::new("/")).join("blobs");
-        Ok(Store { db_path, blob_root })
+        Ok(Store { db_path, blob_root, access: None })
     }
 
     fn connect(&self) -> Result<Connection> {
@@ -148,6 +153,22 @@ impl Store {
         }
         result?;
         Ok(dest)
+    }
+
+    fn visible(&self, conn: &Connection, h: &str) -> Result<bool> {
+        match &self.access {
+            Some(a) => a.visible(conn, h),
+            None => Ok(true),
+        }
+    }
+
+    /// `resolve`, but an artifact the readers may not see does not exist.
+    fn resolve_visible(&self, conn: &Connection, r: &str) -> Result<String> {
+        let h = self.resolve(conn, r)?;
+        if !self.visible(conn, &h)? {
+            bail!("no artifact {r:?}");
+        }
+        Ok(h)
     }
 
     /// Full hash, or a unique prefix of at least 4 hex chars.
@@ -259,13 +280,13 @@ impl Store {
         let mut conn = self.connect()?;
         let mut edges = Vec::new();
         for s in subjects {
-            edges.push((self.resolve(&conn, s)?, "subject"));
+            edges.push((self.resolve_visible(&conn, s)?, "subject"));
         }
         for c in contexts {
-            edges.push((self.resolve(&conn, c)?, "context"));
+            edges.push((self.resolve_visible(&conn, c)?, "context"));
         }
         if let Some(s) = supersedes {
-            edges.push((self.resolve(&conn, s)?, "supersedes"));
+            edges.push((self.resolve_visible(&conn, s)?, "supersedes"));
         }
         // Dropping the transaction without commit rolls it back.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -330,6 +351,9 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (hash, parent, via, depth) = row?;
+            if !self.visible(conn, &hash)? {
+                continue;
+            }
             let mut d = brief(conn, &hash)?;
             d.insert("hash".into(), json!(hash));
             d.insert("parent".into(), json!(parent));
@@ -342,7 +366,7 @@ impl Store {
 
     fn show(&self, r: &str) -> Result<Value> {
         let conn = self.connect()?;
-        let h = self.resolve(&conn, r)?;
+        let h = self.resolve_visible(&conn, r)?;
         let (kind, spec, payload, blob_path, created_at, status) = conn.query_row(
             "SELECT kind, spec, payload, blob_path, created_at, status \
              FROM artifacts WHERE hash=?",
@@ -377,7 +401,7 @@ impl Store {
         d.insert("payload".into(), json!(payload));
         d.insert(
             "edges_out".into(),
-            edge_list(
+            self.edge_list(
                 &conn,
                 "SELECT to_hash, role FROM edges WHERE from_hash=? ORDER BY role, to_hash",
                 &h,
@@ -385,7 +409,7 @@ impl Store {
         );
         d.insert(
             "edges_in".into(),
-            edge_list(
+            self.edge_list(
                 &conn,
                 "SELECT from_hash, role FROM edges WHERE to_hash=? ORDER BY role, from_hash",
                 &h,
@@ -395,6 +419,19 @@ impl Store {
         footnotes.remove(0);
         d.insert("footnotes".into(), Value::Array(footnotes));
         Ok(Value::Object(d))
+    }
+
+    fn edge_list(&self, conn: &Connection, sql: &str, h: &str) -> Result<Value> {
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([h], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (hash, role) = row?;
+            if self.visible(conn, &hash)? {
+                out.push(json!({"hash": hash, "role": role}));
+            }
+        }
+        Ok(Value::Array(out))
     }
 
     fn search(&self, query: &str) -> Result<Vec<Value>> {
@@ -420,7 +457,13 @@ impl Store {
         });
         let rows = rows.and_then(|it| it.collect::<rusqlite::Result<Vec<_>>>());
         let rows = rows.map_err(|e| format!("bad search query: {e}"))?;
-        rows.into_iter()
+        let mut kept = Vec::new();
+        for row in rows {
+            if self.visible(&conn, &row.0)? {
+                kept.push(row);
+            }
+        }
+        kept.into_iter()
             .map(|(hash, kind, spec, status, created_at, snippet)| {
                 Ok(json!({
                     "hash": hash, "kind": kind, "spec": serde_json::from_str::<Value>(&spec)?,
@@ -436,11 +479,15 @@ impl Store {
             "SELECT synthesis, superseded_subject FROM stale_syntheses \
              ORDER BY synthesis, superseded_subject",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(json!({"synthesis": r.get::<_, String>(0)?,
-                      "superseded_subject": r.get::<_, String>(1)?}))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (synthesis, subject) = row?;
+            if self.visible(&conn, &synthesis)? {
+                out.push(json!({"synthesis": synthesis, "superseded_subject": subject}));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -522,13 +569,6 @@ fn brief(conn: &Connection, h: &str) -> Result<Map<String, Value>> {
     Ok(m)
 }
 
-fn edge_list(conn: &Connection, sql: &str, h: &str) -> Result<Value> {
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([h], |r| {
-        Ok(json!({"hash": r.get::<_, String>(0)?, "role": r.get::<_, String>(1)?}))
-    })?;
-    Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
-}
 
 // --- CLI ---------------------------------------------------------------------
 
@@ -538,6 +578,13 @@ struct Cli {
     /// Database path; blobs/ sits next to it.
     #[arg(long, global = true, env = "CE_DB", default_value = "ce.db")]
     db: PathBuf,
+    /// Read as these people (comma-separated): show only what they may all
+    /// read under --policy (§2.7). Writes other than synth are refused.
+    #[arg(long, global = true, env = "CE_READERS")]
+    readers: Option<String>,
+    /// JSON file: labels with their readers, and rules from spec to label.
+    #[arg(long, global = true, env = "CE_POLICY")]
+    policy: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -624,7 +671,16 @@ fn emit(v: &Value) {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let store = Store::new(&cli.db)?;
+    let mut store = Store::new(&cli.db)?;
+    if let Some(readers) = &cli.readers {
+        let Some(path) = &cli.policy else {
+            bail!("--readers needs --policy");
+        };
+        store.access = Some(Access::new(Policy::load(path)?, readers)?);
+        if matches!(cli.cmd, Cmd::Init | Cmd::Ingest { .. } | Cmd::Supersede { .. }) {
+            bail!("with --readers only reads and synth are allowed");
+        }
+    }
     match cli.cmd {
         Cmd::Init => emit(&store.init()?),
         Cmd::Ingest {
@@ -705,7 +761,7 @@ fn run(cli: Cli) -> Result<()> {
 
 fn walk_cmd(store: &Store, dir: Walk, hash: &str) -> Result<()> {
     let conn = store.connect()?;
-    let h = store.resolve(&conn, hash)?;
+    let h = store.resolve_visible(&conn, hash)?;
     store.walk(&conn, dir, &h)?.iter().for_each(emit);
     Ok(())
 }

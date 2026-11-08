@@ -8,7 +8,8 @@ compression grows where questions are asked. Python stdlib only; delete this
 directory and `ce` is unaffected (SPEC §5: "an MCP server over these same
 verbs is a later, optional wrapper").
 
-Env: CE (binary), CE_DB (store), CE_MCP_AGENT / CE_MCP_MODEL (recorded in a
+Env: CE (binary), CE_DB (store), CE_READERS + CE_POLICY (read as these
+people, SPEC §2.7; inherited by ce), CE_MCP_AGENT / CE_MCP_MODEL (recorded in a
 synthesis's spec), CE_MCP_READONLY, CE_MCP_MAX_TEXT.
 
 Register it with an MCP client, e.g. Claude Code:

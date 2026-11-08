@@ -113,6 +113,16 @@ The edge lives on the artifact **making the claim**, and points **at** what it r
 - **Never hard-code semantics** in the schema: no people, teams, services, authorship or trust fields. A judgement such as "this source is unreliable" is itself a **synthesis** with a `subject` edge to the thing it judges. That way judgements carry their own provenance and can themselves be superseded.
 - New roles need a behaviour to justify them. A role is admitted only when traversing it answers a query that search cannot.
 
+### 2.7 Read access: labels from provenance (2026-11-08)
+
+Prompted by a family chat room: its agent should read what everyone in the room may read, and nothing else. A filesystem and a shell cannot express that; provenance can.
+
+- **Nothing about people is stored.** A policy file outside the store (`--policy`, `CE_POLICY`; Kas's lives in his vault) lists `labels` with their readers, `rules` that map a spec to a label (all listed fields equal; a string ending in `*` is a prefix; first match wins), and a `default` label.
+- **An artifact carries its own label** (its first matching rule; a source without one gets `default`) **plus the labels of every source upstream** through `subject` and `context`. So a note made from a private mail and a shared recording is private: the strictest wins. A synthesis with no rule and no source gets `default`.
+- **A caller reads as readers** (`--readers kas,camille`, `CE_READERS`): an artifact is visible when every reader may read every label on it. Hidden artifacts do not exist for that caller: search, walks, edges and stale skip them, show and hash prefixes report "no artifact". A label not in the policy has no readers, so mistakes fail closed.
+- With `--readers` only reads and `synth` run, and a synthesis may only cite what its readers can see.
+- Labels are computed at read time, so changing the policy changes access at once and needs no migration.
+
 ## 3. Schema
 
 The database is the library. Views carry the norms, so every language gets them for free just by querying.
@@ -240,6 +250,7 @@ ce show HASH                                 row + edges both directions (+ blob
 ce up HASH / ce down HASH                    the two walks from §3
 ce search QUERY                              FTS over current artifacts
 ce stale                                     rows from stale_syntheses
+ce --readers A,B --policy FILE <read verb>   the same, limited to what A and B may all read (§2.7)
 ```
 
 Each command prints the hash (or the rows) as JSON lines, so its output can be piped into other tools. An MCP server over these same verbs is a later, optional wrapper, and it would feed, not fetch.
