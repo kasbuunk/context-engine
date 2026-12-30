@@ -18,7 +18,9 @@ search and stay in the original file, which the spec points at.
 
 A session that has grown since the last run is stored again and supersedes its
 previous version (matched on session id / conversation uuid). Re-running with
-nothing new adds nothing.
+nothing new adds nothing, and does not read the files again: size and mtime of
+every file that went in are kept in `$CE_DB.claude-sessions.json`. That file is
+only a shortcut; delete it and the next run reads everything once.
 
 An adapter, not part of the store: it calls `ce` and reads the database only
 to find a session's current version. Python stdlib only; delete this
@@ -171,16 +173,49 @@ def put(db, spec, text, stats):
     if p.returncode != 0:
         print(f"ce ingest failed for {spec['session_id']}: {p.stderr.strip()}", file=sys.stderr)
         stats["failed"] += 1
-        return
+        return False
     new = json.loads(p.stdout.splitlines()[-1])["hash"]
     if prev == new:
         stats["unchanged"] += 1
-        return
+        return True
     if prev:
         subprocess.run([CE, "supersede", new, prev], check=True, capture_output=True)
         stats["updated"] += 1
     else:
         stats["new"] += 1
+    return True
+
+
+class Seen:
+    """Which files went in already, by size and mtime. Per store and renderer."""
+
+    def __init__(self, store):
+        self.path = store + ".claude-sessions.json"
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            d = {}
+        # Another renderer, or a store that was made anew: start over.
+        self.id = [RENDERER, os.stat(store).st_ino]
+        self.files = d.get("files", {}) if d.get("id") == self.id else {}
+
+    @staticmethod
+    def stamp(path):
+        st = os.stat(path)
+        return [st.st_size, st.st_mtime_ns]
+
+    def has(self, path, stamp):
+        return self.files.get(path) == stamp
+
+    def add(self, path, stamp):
+        self.files[path] = stamp
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"id": self.id, "files": self.files}, f)
+        os.replace(tmp, self.path)
 
 
 def main():
@@ -194,12 +229,18 @@ def main():
     db = sqlite3.connect(f"file:{os.environ['CE_DB']}?mode=ro", uri=True)
     db.execute("PRAGMA busy_timeout = 60000")
 
-    stats = {"new": 0, "updated": 0, "unchanged": 0, "empty": 0, "failed": 0}
+    stats = {"new": 0, "updated": 0, "unchanged": 0, "empty": 0, "failed": 0, "not_reread": 0}
+    seen = Seen(os.environ["CE_DB"])
     sessions = claude_code_sessions(a.claude_code, skip)
     for sid, path in sorted(sessions.items()):
+        stamp = seen.stamp(path)  # before reading: a file that grows meanwhile is read again
+        if seen.has(path, stamp):
+            stats["not_reread"] += 1
+            continue
         lines, meta = render_claude_code(path)
         if not lines:
             stats["empty"] += 1
+            seen.add(path, stamp)
             continue
         project = meta["cwd"] or os.path.basename(os.path.dirname(path))
         title = meta["titles"][-1] if meta["titles"] else ""
@@ -215,9 +256,15 @@ def main():
         }
         if title:
             spec["title"] = title
-        put(db, spec, text, stats)
+        if put(db, spec, text, stats):
+            seen.add(path, stamp)
+    seen.save()
 
     for export in a.claude_ai:
+        stamp, ok = seen.stamp(export), True
+        if seen.has(export, stamp):
+            stats["not_reread"] += 1
+            continue
         with open(export, encoding="utf-8") as f:
             convs = json.load(f)
         for c in convs:
@@ -235,7 +282,10 @@ def main():
                 "title": c.get("name") or "", "export": export,
                 "started_at": c.get("created_at"), "ended_at": c.get("updated_at"), "renderer": RENDERER,
             }
-            put(db, spec, text, stats)
+            ok = put(db, spec, text, stats) and ok
+        if ok:
+            seen.add(export, stamp)
+            seen.save()
 
     print(json.dumps({"claude_code_sessions": len(sessions), **stats}))
 

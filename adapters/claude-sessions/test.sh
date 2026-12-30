@@ -37,11 +37,13 @@ PY
 "$CE" search third | grep -q claude-ai-conversation
 
 # Re-run: nothing new.
+out=$(run); python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["new"]==0 and s["updated"]==0 and s["not_reread"]==2, s' "$out"
+rm "$CE_DB.claude-sessions.json"   # without the shortcut: read again, still nothing new
 out=$(run); python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["new"]==0 and s["updated"]==0 and s["unchanged"]==2, s' "$out"
 
 # The session grows: stored again, superseding the old version.
 line assistant 4 '[{"type":"text","text":"Also in shallow ponds."}]' >> "$tmp/live/proj/$sid.jsonl"
-out=$(run); python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["updated"]==1 and s["unchanged"]==1, s' "$out"
+out=$(run); python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["updated"]==1 and s["not_reread"]==1, s' "$out"
 n=$("$CE" search ditches | wc -l); [ "$n" = 1 ] || { echo "old version still current ($n)"; exit 1; }
 "$CE" search ponds | grep -q claude-code-session
 echo "ok: ce-claude-sessions"

@@ -29,4 +29,14 @@ python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["new"]==2, s' "
 "$CE" search Vouvant | grep -q photo-places-month || { echo "visit missing"; exit 1; }
 "$CE" search '"absence of evidence" OR "not evidence of absence"' | grep -q . || { echo "lower-bound caveat missing"; exit 1; }
 out=$(run); python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["unchanged"]==2, s' "$out"
+# Phone positions: only the month that has them is stored again.
+python3 - "$tmp/l.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("ALTER TABLE visits ADD COLUMN phone_count INTEGER NOT NULL DEFAULT 0")
+c.execute("UPDATE visits SET phone_count=7 WHERE place='Vouvant'")
+c.commit()
+PY
+out=$(run); python3 -c 'import json,sys; s=json.loads(sys.argv[1]); assert s["updated"]==1 and s["unchanged"]==1, s' "$out"
+"$CE" search '"7 phone positions"' | grep -q photo-places-month || { echo "phone positions missing"; exit 1; }
 echo "ok: ce-photo-places"

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Feed where-was-I, derived from photo GPS, into a context engine per month.
+"""Feed where-was-I, derived from photo and phone GPS, into a context engine per month.
 
 Reads a location database with tables `visits` (ts_start, ts_end,
 photo_count, place, town, admin1, admin2, country_name, km_from_home,
 trip_id) and `trips` (trip_id, ts_start, ts_end, days, countries, places,
 max_km_from_home), as built by a photo-location pipeline that clusters
-geotagged photos into visits and away-from-home runs into trips.
+geotagged photos into visits and away-from-home runs into trips. A `visits`
+column `phone_count` (optional) counts positions the phone itself reported.
 
   --db FILE   the location database (opened read-only)
   --tz ZONE   day boundary (default Europe/Amsterdam)
@@ -13,7 +14,7 @@ geotagged photos into visits and away-from-home runs into trips.
 Points are data, places are context. The unit is a month: the trips that
 touch it, then one line per day with the places visited, the nearest town,
 region, country and distance from home. Days at home are folded into one
-count. Photo GPS is a lower bound: no photo, no trace. Every digest says so,
+count. A month with phone positions says so. Photo GPS is a lower bound: no photo, no trace. Every digest says so,
 so an agent does not read a quiet month as "stayed home".
 
 A month that changes supersedes its previous version; re-running with
@@ -52,22 +53,26 @@ def main():
     home = meta.get("home_place")
 
     months = {}
-    for ts, n, place, town, a1, a2, country, km in src.execute(
-            "SELECT ts_start, photo_count, place, town, admin1, admin2, country_name, km_from_home "
+    phone_col = "phone_count" if any(c[1] == "phone_count" for c in src.execute("PRAGMA table_info(visits)")) else "0"
+    for ts, n, ph, place, town, a1, a2, country, km in src.execute(
+            f"SELECT ts_start, photo_count, {phone_col}, place, town, admin1, admin2, country_name, km_from_home "
             "FROM visits ORDER BY ts_start"):
         d = day(ts)
-        m = months.setdefault(d[:7], {"days": {}, "home": set(), "trips": {}})
+        m = months.setdefault(d[:7], {"days": {}, "home": set(), "phone": set(), "trips": {}})
+        if ph:
+            m["phone"].add(d)
         if km is not None and km < HOME_KM:
             m["home"].add(d)
             continue
         where = ", ".join(dict.fromkeys(x for x in (place, town, a2 or a1, country) if x))
-        m["days"].setdefault(d, []).append(f"{where} ({km:.0f} km from home, {n} photos)")
+        m["days"].setdefault(d, []).append(f"{where} ({km:.0f} km from home, " +
+                                          (f"{n} photos, {ph} phone positions)" if ph else f"{n} photos)"))
     for tid, t0, t1, ndays, countries, places, maxkm in src.execute(
             "SELECT trip_id, ts_start, ts_end, days, countries, places, max_km_from_home FROM trips"):
         line = f"{day(t0)} to {day(t1)} ({ndays} days, up to {maxkm:.0f} km): {countries}; {places}"
         mo = day(t0)[:7]
         while mo <= day(t1)[:7]:
-            months.setdefault(mo, {"days": {}, "home": set(), "trips": {}})["trips"][tid] = line
+            months.setdefault(mo, {"days": {}, "home": set(), "phone": set(), "trips": {}})["trips"][tid] = line
             y, mm = int(mo[:4]), int(mo[5:]) + 1
             mo = f"{y + (mm > 12)}-{(mm - 1) % 12 + 1:02d}"
 
@@ -78,10 +83,15 @@ def main():
         "ORDER BY created_at", (TYPE,)).fetchall())
     stats = {"months": len(months), "new": 0, "updated": 0, "unchanged": 0, "failed": 0}
     for mo, m in sorted(months.items()):
-        head = [f"# Places, {mo} (from photo GPS)",
-                "source: geotagged photos only; a day without photos leaves no trace, so absence here is not evidence of absence"]
+        if m["phone"]:
+            head = [f"# Places, {mo} (from phone and photo GPS)",
+                    f"source: the phone's own positions on {len(m['phone'])} days, plus geotagged photos; the phone reports "
+                    "movement, not every stop, so absence here is not evidence of absence"]
+        else:
+            head = [f"# Places, {mo} (from photo GPS)",
+                    "source: geotagged photos only; a day without photos leaves no trace, so absence here is not evidence of absence"]
         if m["home"]:
-            head.append(f"days with photos at home{f' ({home})' if home else ''}: {len(m['home'])}")
+            head.append(f"days with {'positions' if m['phone'] else 'photos'} at home{f' ({home})' if home else ''}: {len(m['home'])}")
         if m["trips"]:
             head.append("trips away from home:")
             head += [f"- {t}" for _, t in sorted(m["trips"].items())]
